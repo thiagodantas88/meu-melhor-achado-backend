@@ -853,9 +853,46 @@ def search_store_shortcuts(query: str, cep: str) -> list[dict]:
     ]
 
 
+def search_mambo(query: str, cep: str) -> list[dict]:
+    base = "https://www.mambo.com.br"
+    response = httpx.get(
+        base + "/api/catalog_system/pub/products/search/",
+        params={"ft": query, "_from": 0, "_to": 11},
+        timeout=REQUEST_TIMEOUT,
+    )
+    response.raise_for_status()
+    offers = []
+    for product in response.json():
+        slug = product.get("linkText") or ""
+        title = product.get("productName") or ""
+        if not re.fullmatch(r"[\w-]+", slug) or not title:
+            continue
+        if not all(token in normalize_text(title) for token in query_tokens(query)):
+            continue
+        candidates = []
+        for sku in product.get("items", []):
+            for seller in sku.get("sellers", []):
+                sale = seller.get("commertialOffer") or {}
+                price = sale.get("Price")
+                if sale.get("IsAvailable") and isinstance(price, (int, float)) and price > 0:
+                    candidates.append((price, sku, sale))
+        if not candidates:
+            continue
+        price, sku, sale = min(candidates, key=lambda candidate: candidate[0])
+        images = sku.get("images") or []
+        offers.append({
+            "title": title, "price": price, "source": "Mambo", "source_type": "retailer",
+            "url": f"{base}/{slug}/p?skuId={sku['itemId']}", "is_partner": False,
+            "image_url": images[0].get("imageUrl") if images else None,
+            "original_price": sale.get("ListPrice") if (sale.get("ListPrice") or 0) > price else None,
+            "shipping_note": f"Consulte entrega e frete para o CEP {cep} na loja.",
+        })
+    return offers
+
+
 def search_mobilia_offers(query: str, cep: str = "59091-130") -> list[dict]:
     offers = []
-    searchers = [search_amazon, search_magalu, search_mercado_livre, search_bing, search_duckduckgo]
+    searchers = [search_amazon, search_magalu, search_mercado_livre, search_bing, search_duckduckgo, search_mambo]
     with ThreadPoolExecutor(max_workers=len(searchers)) as executor:
         futures = [executor.submit(searcher, query, cep) for searcher in searchers]
         try:
