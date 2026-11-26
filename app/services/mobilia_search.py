@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import csv
+from time import monotonic
 import base64
 import io
 import json
@@ -853,9 +854,22 @@ def search_store_shortcuts(query: str, cep: str) -> list[dict]:
     ]
 
 
-def search_mambo(query: str, cep: str) -> list[dict]:
-    base = "https://www.mambo.com.br"
-    response = httpx.get(
+REGIONAL_CATALOGS = {
+    "Webcontinental": "https://www.webcontinental.com.br",
+    "Spicy": "https://www.spicy.com.br",
+    "Divvino": "https://www.divvino.com.br",
+    "GBarbosa": "https://www.gbarbosa.com.br",
+    "Bistek": "https://www.bistek.com.br",
+    "Santa Luzia": "https://www.santaluzia.com.br",
+    "Carone": "https://www.carone.com.br",
+    "World Wine": "https://www.worldwine.com.br",
+    "Pague Menos Supermercados": "https://www.supermercadospaguemenos.com.br",
+}
+
+
+def search_regional_catalog(client, source: str, base: str, query: str, cep: str) -> list[dict]:
+    deadline = monotonic() + 10
+    response = client.get(
         base + "/api/catalog_system/pub/products/search/",
         params={"ft": query, "_from": 0, "_to": 11},
         timeout=REQUEST_TIMEOUT,
@@ -875,28 +889,53 @@ def search_mambo(query: str, cep: str) -> list[dict]:
                 sale = seller.get("commertialOffer") or {}
                 price = sale.get("Price")
                 if sale.get("IsAvailable") and isinstance(price, (int, float)) and price > 0:
-                    candidates.append((price, sku, sale))
+                    candidates.append((price, sku, seller.get("sellerId")))
         if not candidates:
             continue
-        price, sku, sale = min(candidates, key=lambda candidate: candidate[0])
-        images = sku.get("images") or []
-        offers.append({
-            "title": title, "price": price, "source": "Mambo", "source_type": "retailer",
-            "url": f"{base}/{slug}/p?skuId={sku['itemId']}", "is_partner": False,
-            "image_url": images[0].get("imageUrl") if images else None,
-            "original_price": sale.get("ListPrice") if (sale.get("ListPrice") or 0) > price else None,
-            "shipping_note": f"Consulte entrega e frete para o CEP {cep} na loja.",
-        })
+        for _, sku, seller in sorted(candidates, key=lambda candidate: candidate[0])[:3]:
+            if monotonic() >= deadline:
+                return offers
+            try:
+                quote = client.post(base + "/api/checkout/pub/orderForms/simulation", json={
+                    "postalCode": cep, "country": "BRA",
+                    "items": [{"id": sku["itemId"], "quantity": 1, "seller": seller}],
+                })
+                quote.raise_for_status()
+                data = quote.json()
+                item = data["items"][0]
+                centavos = item.get("sellingPrice")
+                if item.get("availability") != "available" or not centavos or centavos <= 0:
+                    continue
+                rates = [sla["price"] for line in data["logisticsInfo"] if line.get("itemIndex") == 0
+                         for sla in line.get("slas", []) if sla.get("deliveryChannel") == "delivery"
+                         and isinstance(sla.get("price"), int) and sla["price"] >= 0]
+                if not rates:
+                    continue
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+                continue
+            freight = min(rates)
+            images = sku.get("images") or []
+            offers.append({
+                "title": title, "price": centavos / 100, "source": source, "source_type": "retailer",
+                "url": f"{base}/{slug}/p?skuId={sku['itemId']}", "is_partner": False,
+                "image_url": images[0].get("imageUrl") if images else None,
+                "shipping_note": (f"Entrega para {cep[:5]}-{cep[5:]}: R$ {freight/100:.2f} · "
+                                  f"Total com frete: R$ {(centavos+freight)/100:.2f}").replace(".", ","),
+                "_total": centavos + freight,
+            })
+            break
     return offers
 
 
 def search_mobilia_offers(query: str, cep: str = "59091-130") -> list[dict]:
     offers = []
-    searchers = [search_amazon, search_magalu, search_mercado_livre, search_bing, search_duckduckgo, search_mambo]
-    with ThreadPoolExecutor(max_workers=len(searchers)) as executor:
-        futures = [executor.submit(searcher, query, cep) for searcher in searchers]
+    if not re.fullmatch(r"\d{5}-?\d{3}", cep):
+        return []
+    with httpx.Client(timeout=REQUEST_TIMEOUT) as client, ThreadPoolExecutor(max_workers=len(REGIONAL_CATALOGS)) as executor:
+        futures = [executor.submit(search_regional_catalog, client, source, base, query, cep.replace("-", ""))
+                   for source, base in REGIONAL_CATALOGS.items()]
         try:
-            for future in as_completed(futures, timeout=15):
+            for future in as_completed(futures):
                 try:
                     offers.extend(future.result(timeout=1))
                 except Exception:
@@ -904,7 +943,7 @@ def search_mobilia_offers(query: str, cep: str = "59091-130") -> list[dict]:
         except TimeoutError:
             for future in futures:
                 future.cancel()
-    return sort_offers(offers, query)
+    return sorted(sort_offers(offers, query), key=lambda offer: offer["_total"])
 
 
 def offers_to_csv(rows: list[dict]) -> bytes:
